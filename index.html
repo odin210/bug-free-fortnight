@@ -1743,6 +1743,30 @@
         return sourceRounds.length;
       },
 
+      // 클라우드/링크 공유용 경량 페이로드 생성 (기본 골프장 프리셋 중복 제거로 용량 최소화)
+      getCloudPayload: () => {
+        const currentUser = UserService.getCurrentUser();
+        const users = UserService.getAllUsers();
+        const allRounds = {};
+        users.forEach(u => {
+          allRounds[u] = StorageService.getRounds(u);
+        });
+        const currentCourses = StorageService.getCourses();
+        const customCourses = currentCourses.filter(c => {
+          const def = DEFAULT_COURSES.find(d => d.id === c.id);
+          return !def || JSON.stringify(def) !== JSON.stringify(c);
+        });
+        return {
+          app: 'golf-score-tracker',
+          version: 6,
+          exportedAt: new Date().toISOString(),
+          currentUser: currentUser,
+          users: users,
+          customCourses: customCourses,
+          allRounds: allRounds
+        };
+      },
+
       // 기기간 전체 데이터 백업 및 동기화 페이로드 생성
       getExportPayload: () => {
         const currentUser = UserService.getCurrentUser();
@@ -1769,6 +1793,15 @@
           if (!data || typeof data !== 'object') return { success: false, error: '유효하지 않은 데이터 형식입니다.' };
           if (data.courses && Array.isArray(data.courses) && data.courses.length > 0) {
             StorageService.saveCourses(data.courses);
+          } else if (Array.isArray(data.customCourses)) {
+            const merged = [...DEFAULT_COURSES];
+            data.customCourses.forEach(cc => {
+              if (!cc || !cc.id) return;
+              const idx = merged.findIndex(m => m.id === cc.id);
+              if (idx !== -1) merged[idx] = cc;
+              else merged.push(cc);
+            });
+            StorageService.saveCourses(merged);
           }
           if (data.users && Array.isArray(data.users) && data.users.length > 0) {
             localStorage.setItem(STORAGE_KEYS.USER_LIST, JSON.stringify(data.users));
@@ -1827,69 +1860,182 @@
         }
       },
 
-      // 다중 글로벌 클라우드 저장소 업로드 (JSONBlob ➔ npoint ➔ Firebase 다중 백업)
-      uploadToCloud: async () => {
-        const payload = StorageService.getExportPayload();
-        const payloadStr = JSON.stringify(payload);
-
-        // 1. JSONBlob API 시도 (가장 빠르고 안정적인 무료 JSON 클라우드)
-        try {
-          const res = await fetch('https://jsonblob.com/api/jsonBlob', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json'
-            },
-            body: payloadStr
-          });
-          if (res.ok) {
-            const location = res.headers.get('Location') || res.headers.get('x-jsonblob');
-            if (location) {
-              const parts = location.split('/');
-              const blobId = parts[parts.length - 1];
-              return { success: true, code: `JB-${blobId}`, provider: 'jsonblob' };
+      // 클라우드 전송용 순수 ASCII 압축/인코딩 (한글 깨짐 방지 및 용량 75% 절감)
+      packCloudData: async (payloadObj) => {
+        const jsonStr = JSON.stringify(payloadObj);
+        if (typeof CompressionStream === 'function') {
+          try {
+            const stream = new Blob([jsonStr]).stream().pipeThrough(new CompressionStream('gzip'));
+            const buf = await new Response(stream).arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let binary = '';
+            for (let i = 0; i < bytes.length; i++) {
+              binary += String.fromCharCode(bytes[i]);
             }
+            return JSON.stringify({ v: 6, gz: btoa(binary) });
+          } catch (e) {
+            console.warn('gzip 압축 실패, Base64로 대체:', e);
           }
-        } catch (e) {
-          console.warn('JSONBlob 시도 실패:', e);
         }
-
-        // 2. npoint.io API 시도 (대체 클라우드)
-        try {
-          const res = await fetch('https://api.npoint.io/docs', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: payloadStr
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (data && data.id) {
-              return { success: true, code: `NP-${data.id}`, provider: 'npoint' };
-            }
-          }
-        } catch (e) {
-          console.warn('npoint 시도 실패:', e);
-        }
-
-        // 3. Fallback: 6자리 해시 기반 로컬 클라우드 코드
-        const safeBase64 = StorageService.encodeToSafeBase64(payloadStr);
-        if (safeBase64) {
-          return { success: true, code: 'LINK-ONLY', rawBase64: safeBase64, provider: 'direct' };
-        }
-
-        return { success: false, error: '클라우드 전송에 실패했습니다.' };
+        return JSON.stringify({ v: 6, b64: StorageService.encodeToSafeBase64(jsonStr) });
       },
 
-      // 다중 글로벌 클라우드 저장소에서 데이터 다운로드
+      unpackCloudData: async (rawText) => {
+        const parsed = typeof rawText === 'string' ? JSON.parse(rawText) : rawText;
+        if (parsed && typeof parsed.gz === 'string' && typeof DecompressionStream === 'function') {
+          const binary = atob(parsed.gz);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+          const text = await new Response(stream).text();
+          return JSON.parse(text);
+        }
+        if (parsed && typeof parsed.b64 === 'string') {
+          const decoded = StorageService.decodeFromSafeBase64(parsed.b64);
+          if (decoded) return JSON.parse(decoded);
+        }
+        return parsed;
+      },
+
+      fetchWithTimeout: async (url, options = {}, timeoutMs = 8000) => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+        try {
+          const opts = controller ? { ...options, signal: controller.signal } : options;
+          return await fetch(url, opts);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      },
+
+      // 6자리 숫자 코드 클라우드 업로드 (Vercel /api/sync 우선 ➔ 브라우저 직접 dpaste.com + da.gd 폴백)
+      uploadToCloud: async () => {
+        const payload = StorageService.getCloudPayload();
+        const packedStr = await StorageService.packCloudData(payload);
+
+        // 1. 동일 도메인 서버리스 API 시도 (Vercel 배포 환경 - CORS/차단 걱정 없음)
+        if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+          try {
+            const res = await StorageService.fetchWithTimeout('/api/sync', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ data: packedStr })
+            }, 10000);
+            const ctype = res.headers.get('content-type') || '';
+            if (res.ok && ctype.includes('application/json')) {
+              const data = await res.json();
+              if (data && data.success && /^\d{6}$/.test(String(data.code))) {
+                return { success: true, code: String(data.code), provider: data.provider || 'vercel-sync' };
+              }
+            }
+          } catch (e) {
+            console.warn('/api/sync 업로드 시도 실패, 직접 업로드로 전환:', e);
+          }
+        }
+
+        // 2. 브라우저 직접 업로드 폴백 (dpaste.com + da.gd, 로컬 HTML / GitHub Pages 등에서도 동작)
+        try {
+          const formBody = new URLSearchParams({
+            expiry_days: '7',
+            content: packedStr
+          });
+          const pasteRes = await StorageService.fetchWithTimeout('https://dpaste.com/api/v2/', {
+            method: 'POST',
+            body: formBody
+          }, 9000);
+
+          if (pasteRes.ok) {
+            const pasteText = (await pasteRes.text()).trim();
+            const match = pasteText.match(/https:\/\/dpaste\.com\/[A-Za-z0-9]+/);
+            if (match) {
+              const rawUrl = `${match[0]}.txt`;
+              for (let attempt = 0; attempt < 6; attempt++) {
+                const code = String(Math.floor(100000 + Math.random() * 900000));
+                const slug = `gsc${code}`;
+                const shortRes = await StorageService.fetchWithTimeout(
+                  `https://da.gd/s?url=${encodeURIComponent(rawUrl)}&shorturl=${encodeURIComponent(slug)}`,
+                  { cache: 'no-store' },
+                  7000
+                );
+                const shortText = (await shortRes.text()).trim();
+                if (shortRes.ok && shortText.startsWith('https://da.gd/')) {
+                  return { success: true, code: code, provider: 'dpaste+dagd' };
+                }
+                if (shortRes.status === 400 && /taken|exist/i.test(shortText)) {
+                  continue;
+                }
+                break;
+              }
+            }
+          }
+        } catch (e) {
+          console.warn('직접 클라우드 업로드 실패:', e);
+        }
+
+        return {
+          success: false,
+          error: '클라우드 서버에 연결하지 못했습니다. 아래 [동기화 링크 복사] 또는 [텍스트 복사]를 이용해주세요.'
+        };
+      },
+
+      // 6자리 숫자 코드 및 레거시 코드 다운로드
       downloadFromCloud: async (code) => {
         const rawCode = (code || '').trim();
         if (!rawCode) return { success: false, error: '동기화 코드를 입력해주세요.' };
 
-        // JSONBlob 코드 처리
-        if (rawCode.startsWith('JB-') || rawCode.length > 20) {
+        // 1. 6자리 숫자 코드 처리 (표준)
+        if (/^\d{6}$/.test(rawCode)) {
+          // 1-A. 동일 도메인 서버리스 API 조회
+          if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+            try {
+              const res = await StorageService.fetchWithTimeout(`/api/sync?code=${encodeURIComponent(rawCode)}`, {
+                cache: 'no-store'
+              }, 10000);
+              const ctype = res.headers.get('content-type') || '';
+              if (res.ok && ctype.includes('application/json')) {
+                const json = await res.json();
+                if (json && json.success && json.data) {
+                  const unpacked = await StorageService.unpackCloudData(json.data);
+                  return StorageService.importPayload(unpacked);
+                }
+              }
+            } catch (e) {
+              console.warn('/api/sync 다운로드 시도 실패, 직접 조회로 전환:', e);
+            }
+          }
+
+          // 1-B. 브라우저 직접 조회 (da.gd + dpaste.com)
+          try {
+            const lookupRes = await StorageService.fetchWithTimeout(
+              `https://da.gd/gsc${encodeURIComponent(rawCode)}+`,
+              { cache: 'no-store' },
+              7000
+            );
+            if (lookupRes.ok) {
+              const targetUrl = (await lookupRes.text()).trim();
+              if (targetUrl.startsWith('https://')) {
+                const dataRes = await StorageService.fetchWithTimeout(targetUrl, { cache: 'no-store' }, 9000);
+                if (dataRes.ok) {
+                  const rawText = await dataRes.text();
+                  const unpacked = await StorageService.unpackCloudData(rawText);
+                  return StorageService.importPayload(unpacked);
+                }
+              }
+            }
+          } catch (e) {
+            console.warn('직접 클라우드 다운로드 실패:', e);
+          }
+
+          return { success: false, error: '6자리 동기화 코드가 만료되었거나 올바르지 않습니다.' };
+        }
+
+        // 2. 레거시 JSONBlob 코드 처리
+        if (rawCode.startsWith('JB-') || (rawCode.length > 20 && !rawCode.includes('{'))) {
           const blobId = rawCode.replace('JB-', '');
           try {
-            const res = await fetch(`https://jsonblob.com/api/jsonBlob/${blobId}`, {
+            const res = await StorageService.fetchWithTimeout(`https://jsonblob.com/api/jsonBlob/${blobId}`, {
               headers: { 'Accept': 'application/json' }
             });
             if (res.ok) {
@@ -1901,11 +2047,11 @@
           }
         }
 
-        // npoint 코드 처리
+        // 3. 레거시 npoint 코드 처리
         if (rawCode.startsWith('NP-')) {
           const npId = rawCode.replace('NP-', '');
           try {
-            const res = await fetch(`https://api.npoint.io/${npId}`);
+            const res = await StorageService.fetchWithTimeout(`https://api.npoint.io/${npId}`);
             if (res.ok) {
               const data = await res.json();
               return StorageService.importPayload(data);
@@ -1915,7 +2061,7 @@
           }
         }
 
-        // Base64 직접 복원 시도
+        // 4. Base64 직접 복원 시도
         const decodedStr = StorageService.decodeFromSafeBase64(rawCode);
         if (decodedStr) {
           try {
@@ -2470,13 +2616,19 @@
               </button>
 
               ${code ? `
-                <div class="p-3 bg-slate-950/90 rounded-xl border border-amber-500/60 text-center space-y-1 animate-fade-in">
-                  <div class="text-[11px] text-slate-400">발급된 동기화 번호</div>
-                  <div class="text-2xl font-black text-amber-400 tracking-widest font-mono select-all">
-                    ${code}
+                <div class="p-3 bg-slate-950/90 rounded-xl border border-amber-500/60 text-center space-y-1.5 animate-fade-in">
+                  <div class="text-[11px] text-slate-400">발급된 6자리 동기화 번호 (7일간 유효)</div>
+                  <div class="flex items-center justify-center gap-2">
+                    <div class="text-2xl font-black text-amber-400 tracking-widest font-mono select-all">
+                      ${code}
+                    </div>
+                    <button onclick="navigator.clipboard && navigator.clipboard.writeText('${code}').then(() => alert('📋 6자리 번호(${code})가 복사되었습니다!'))"
+                            class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-amber-300 text-[10px] font-bold rounded-lg border border-slate-700">
+                      복사
+                    </button>
                   </div>
                   <div class="text-[10px] text-amber-200/80">
-                    💡 PC나 다른 브라우저에서 아래 [가져오기] 칸에 위 6자리를 입력하세요!
+                    💡 PC나 다른 브라우저에서 아래 [가져오기] 칸에 위 6자리 숫자를 입력하세요!
                   </div>
                 </div>
               ` : ''}
@@ -2485,8 +2637,9 @@
               <div class="pt-2 border-t border-slate-800/80 space-y-1.5">
                 <span class="text-[11px] text-slate-300 block font-medium">다른 기기에서 데이터 가져오기:</span>
                 <div class="flex gap-1.5">
-                  <input type="text" id="syncCodeInput" placeholder="6자리 번호 (예: 748291)"
-                         maxlength="8"
+                  <input type="text" id="syncCodeInput" placeholder="6자리 숫자 (예: 748291)"
+                         inputmode="numeric" maxlength="32"
+                         onkeydown="if(event.key==='Enter') window.appActions.restoreFromCloudSyncCode()"
                          class="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs font-mono font-bold focus:outline-none focus:border-amber-500 text-center uppercase" />
                   <button onclick="window.appActions.restoreFromCloudSyncCode()"
                           class="px-4 py-2 bg-slate-200 hover:bg-white text-slate-950 font-bold rounded-xl text-xs shadow">
@@ -4396,16 +4549,18 @@
 
       generateCloudSyncCode: async () => {
         state.cloudSyncLoading = true;
+        state.cloudSyncCode = '';
         state.syncStatusMessage = '⏳ 클라우드에 데이터를 안전하게 업로드 중입니다...';
         renderApp();
 
         const res = await StorageService.uploadToCloud();
         state.cloudSyncLoading = false;
-        if (res.success) {
+        if (res.success && res.code) {
           state.cloudSyncCode = res.code;
-          state.syncStatusMessage = '✅ 업로드 성공! PC나 다른 브라우저에서 위 6자리 번호를 입력하세요.';
+          state.syncStatusMessage = '✅ 업로드 성공! PC나 다른 브라우저에서 위 6자리 숫자를 입력하세요.';
         } else {
-          state.syncStatusMessage = '⚠️ 클라우드 서버 응답 지연. 아래 [동기화 링크 복사] 또는 [파일 저장]을 이용해주세요!';
+          state.cloudSyncCode = '';
+          state.syncStatusMessage = '⚠️ ' + (res.error || '클라우드 업로드에 실패했습니다. 아래 [동기화 링크 복사] 또는 [텍스트 복사]를 이용해주세요.');
         }
         renderApp();
       },
@@ -4450,12 +4605,12 @@
 
           // 1. 클라우드에 먼저 업로드하여 초단축 링크 생성
           const cloudRes = await StorageService.uploadToCloud();
-          if (cloudRes.success && cloudRes.code && !cloudRes.rawBase64) {
+          if (cloudRes.success && cloudRes.code) {
             syncUrl = `${baseHref}?c=${cloudRes.code}`;
             state.cloudSyncCode = cloudRes.code;
           } else {
-            // 2. 직접 안전 Base64 인코딩 URL 생성
-            const payload = StorageService.getExportPayload();
+            // 2. 직접 안전 Base64 인코딩 URL 생성 (경량 페이로드 사용)
+            const payload = StorageService.getCloudPayload();
             const jsonStr = JSON.stringify(payload);
             const safeB64 = StorageService.encodeToSafeBase64(jsonStr);
             syncUrl = `${baseHref}#sync=${safeB64}`;
@@ -4480,7 +4635,7 @@
 
       copySyncCodeText: () => {
         try {
-          const payload = StorageService.getExportPayload();
+          const payload = StorageService.getCloudPayload();
           const jsonStr = JSON.stringify(payload);
           const safeB64 = StorageService.encodeToSafeBase64(jsonStr);
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -5205,6 +5360,8 @@
           if (res.success) {
             history.replaceState(null, null, window.location.pathname);
             alert(`🎉 클라우드 동기화 완료!\n모바일에서 기록한 라운드 데이터가 성공적으로 복원되었습니다.`);
+          } else {
+            alert('❌ 클라우드 동기화 실패: ' + (res.error || '동기화 코드가 만료되었거나 올바르지 않습니다.'));
           }
         } else if (querySync || hash.startsWith('#sync=')) {
           const rawEncoded = querySync || hash.replace('#sync=', '');
